@@ -66,6 +66,25 @@ const migrateItem = (it) => {
   return migrated;
 };
 
+// Project file format version. Bump it when saved data needs a migration on load.
+//  v3: Counter Small / Counter Medium GLBs were turned 180° (they now face the other way),
+//      so older files get +PI on their rotY to keep looking the same.
+const PROJECT_FORMAT_VERSION = 3;
+const TURNED_180_IN_V3 = new Set(["counter_small", "counter_medium"]);
+const migrateProjectItems = (items, fromVersion) => {
+  if ((fromVersion || 1) >= 3) return items;
+  const turned = new Set();
+  const out = items.map((it) => {
+    if (!TURNED_180_IN_V3.has(it.modelId || it.catalogId)) return it;
+    turned.add(it.uid);
+    return { ...it, rotY: (it.rotY || 0) + Math.PI };
+  });
+  // Props attached to a turned parent keep their world position: their offset is stored in the parent's frame
+  return out.map((it) => (it.parentUid && it.localOffset && turned.has(it.parentUid))
+    ? { ...it, localOffset: { ...it.localOffset, x: -it.localOffset.x, z: -it.localOffset.z } }
+    : it);
+};
+
 function isRepeatableSocket(socketName) {
   return socketName.includes("shelf");
 }
@@ -3754,7 +3773,7 @@ export default function BoothPlannerV2() {
 
   // ===================== File menu =====================
   const buildProjectData = () => ({
-    version: 2,
+    version: PROJECT_FORMAT_VERSION,
     name: projectName,
     savedAt: new Date().toISOString(),
     manifestUrl,
@@ -3793,7 +3812,7 @@ socketStates: (() => {
     if (data.floorD) setFloorD(data.floorD);
     if (data.floorColor) setFloorColor(data.floorColor);
     setFloorPlan(data.floorPlan || null);
-    setItems((data.items || []).map(it => {
+    setItems(migrateProjectItems(data.items || [], data.version).map(it => {
       // Accept both modelId (unified format) and catalogId (legacy BP format)
       let migrated = migrateItem(it);
       if (migrated.modelId && !migrated.catalogId) {
