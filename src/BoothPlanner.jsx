@@ -955,19 +955,38 @@ export default function BoothPlannerV2() {
 
     let isOrbiting = false, lastX = 0, lastY = 0;
     let isPanning = false, panLastX = 0, panLastY = 0;
+    let isDollying = false, leftOrbitPending = null;
     const dom = renderer.domElement;
     const onDown = (e) => {
       if (layoutModeRef.current) {
         // in layout mode only allow pan, no orbit
-        if (e.button === 1 || (e.button === 0 && e.ctrlKey)) { isPanning = true; panLastX = e.clientX; panLastY = e.clientY; e.preventDefault(); }
+        if (e.button === 1 || e.button === 2) { isPanning = true; panLastX = e.clientX; panLastY = e.clientY; e.preventDefault(); }
         return;
       }
-      if (e.button === 2) { isOrbiting = true; lastX = e.clientX; lastY = e.clientY; }
-      else if (e.button === 1) { isPanning = true; panLastX = e.clientX; panLastY = e.clientY; e.preventDefault(); }
-      else if (e.button === 0 && e.altKey) { isOrbiting = true; lastX = e.clientX; lastY = e.clientY; e.preventDefault(); }
-      else if (e.button === 0 && e.ctrlKey) { isPanning = true; panLastX = e.clientX; panLastY = e.clientY; e.preventDefault(); }
+      // Same mouse scheme as Moduluxe Designer:
+      //   left-drag on empty space = orbit (starts once the pointer moves; a drag that starts on an object moves it),
+      //   right-drag = pan, middle-drag = zoom, wheel = zoom.
+      if (e.button === 0) { leftOrbitPending = { x: e.clientX, y: e.clientY }; }
+      else if (e.button === 2) { isPanning = true; panLastX = e.clientX; panLastY = e.clientY; e.preventDefault(); }
+      else if (e.button === 1) { isDollying = true; lastX = e.clientX; lastY = e.clientY; e.preventDefault(); }
     };
     const onMoveOrbit = (e) => {
+      if (leftOrbitPending && !isOrbiting) {
+        if (!(e.buttons & 1)) leftOrbitPending = null;
+        else if (Math.hypot(e.clientX - leftOrbitPending.x, e.clientY - leftOrbitPending.y) > 4) {
+          // only orbit when the press did not grab an object, wall or handle
+          const grabbed = draggingUid || draggingWallUid || draggingWallHandleRef.current;
+          if (!grabbed) { isOrbiting = true; lastX = leftOrbitPending.x; lastY = leftOrbitPending.y; }
+          leftOrbitPending = null;
+        }
+      }
+      if (isDollying) {
+        const dy = e.clientY - lastY; lastY = e.clientY;
+        const minR = layoutModeRef.current ? 1 : 3, maxR = layoutModeRef.current ? 80 : 40;
+        radius = Math.min(Math.max(radius * Math.pow(0.95, -dy * 0.1), minR), maxR);
+        updateCamera();
+        return;
+      }
       if (isPanning) {
         const dx = e.clientX - panLastX, dy = e.clientY - panLastY;
         panLastX = e.clientX; panLastY = e.clientY;
@@ -986,24 +1005,12 @@ export default function BoothPlannerV2() {
       lastX = e.clientX; lastY = e.clientY;
       updateCamera();
     };
-    const onUp = () => { isOrbiting = false; isPanning = false; };
+    const onUp = () => { isOrbiting = false; isPanning = false; isDollying = false; leftOrbitPending = null; };
     const onWheel = (e) => {
       e.preventDefault();
       // Normalizar deltaY según deltaMode (pixel vs line vs page)
       const normY = e.deltaMode === 1 ? e.deltaY * 20 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
       const normX = e.deltaMode === 1 ? e.deltaX * 20 : e.deltaMode === 2 ? e.deltaX * 400 : e.deltaX;
-
-      // Dos dedos con componente horizontal = pan (trackpad/Magic Mouse)
-      if (Math.abs(normX) > Math.abs(normY) * 0.3 && !e.ctrlKey) {
-        const forward = new THREE.Vector3().subVectors(target, activeCam.position).normalize();
-        const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
-        const upV = new THREE.Vector3().crossVectors(right, forward).normalize();
-        const panSpeed = radius * 0.003;
-        target.addScaledVector(right, normX * panSpeed * 0.01);
-        target.addScaledVector(upV, -normY * panSpeed * 0.01);
-        updateCamera();
-        return;
-      }
 
       // Array mode: scroll = cantidad de copias
       if (lineStateRef.current.active) {
@@ -1025,10 +1032,11 @@ export default function BoothPlannerV2() {
       }
 
       // Zoom — normalizado y menos sensible
-      const zoomDelta = normY * 0.003;
+      // same curve as Moduluxe's OrbitControls (pinch = ctrl+wheel is faster)
       const minRadius = layoutModeRef.current ? 1 : 3;
       const maxRadius = layoutModeRef.current ? 80 : 40;
-      radius = Math.min(Math.max(radius + zoomDelta * radius * 0.1, minRadius), maxRadius);
+      const zoomScale = Math.pow(0.95, Math.abs(normY) * (e.ctrlKey ? 0.05 : 0.01));
+      radius = Math.min(Math.max(normY < 0 ? radius * zoomScale : radius / zoomScale, minRadius), maxRadius);
       updateCamera();
     };
     const onCtx = (e) => e.preventDefault();
@@ -1539,7 +1547,7 @@ export default function BoothPlannerV2() {
             };
           });
         }
-      } else {
+      } else if (!e.shiftKey) {   // Shift+click on empty floor keeps the selection (as in Moduluxe)
         threeRef.current.setSelected(null);
         threeRef.current.setSelectedWall(null);
         selectionDepthRef.current = null;
@@ -3284,35 +3292,9 @@ export default function BoothPlannerV2() {
         if (!selectedUids.length) return;
         e.preventDefault();
 
-        if (e.shiftKey) {
-          // Shift = rotar
-          const deg = 15;
-          const delta = (e.key === "ArrowLeft" ? -1 : 1) * (deg * Math.PI / 180);
-          setItems((prev) => {
-            const selItems = prev.filter((it) => selectedUids.includes(it.uid));
-            if (e.altKey) {
-              // Shift+Alt = cada objeto rota en su propio origen
-              return prev.map((it) => selectedUids.includes(it.uid) ? { ...it, rotY: it.rotY + delta } : it);
-            }
-            // rotar alrededor del pivote formal si hay grupo, o centroide si es selección manual
-            const allSameGroup = selItems.length > 1 && selItems.every((it) => getOuterGroupId(it) && getOuterGroupId(it) === getOuterGroupId(selItems[0]));
-            const pivotItem = allSameGroup ? (selItems.find((it) => it.pivotX != null) || selItems[0]) : null;
-            const pivotX = pivotItem ? (pivotItem.pivotX ?? pivotItem.x) : selItems.reduce((s, it) => s + it.x, 0) / selItems.length;
-            const pivotZ = pivotItem ? (pivotItem.pivotZ ?? pivotItem.z) : selItems.reduce((s, it) => s + it.z, 0) / selItems.length;
-            if (selItems.length > 1) {
-              const axis = new THREE.Vector3(0, 1, 0);
-              return prev.map((it) => {
-                if (!selectedUids.includes(it.uid)) return it;
-                const rel = new THREE.Vector3(it.x - pivotX, 0, it.z - pivotZ).applyAxisAngle(axis, delta);
-                return { ...it, x: pivotX + rel.x, z: pivotZ + rel.z, rotY: it.rotY + delta };
-              });
-            }
-            // objeto individual
-            return prev.map((it) => selectedUids.includes(it.uid) ? { ...it, rotY: it.rotY + delta } : it);
-          });
-        } else {
+        {
           // Sin Shift = mover en el eje local del objeto más alineado con la cámara
-          const STEP = 0.1;
+          const STEP = e.shiftKey ? 0.10 : 0.01; // 1 cm, or 10 cm with Shift (as in Moduluxe)
           const cam = threeRef.current.getActiveCamera();
           const target = threeRef.current.target || new THREE.Vector3(0, 0, 0);
           // eje derecho y forward de la cámara proyectados al piso
@@ -3348,6 +3330,37 @@ export default function BoothPlannerV2() {
               pivotZ: it.pivotZ != null ? it.pivotZ + dz : it.pivotZ };
           }));
         }
+        return;
+      }
+
+      // Q / E: rotate the selection 15° (Alt = each object around its own origin).
+      // Rotation lives on keys because Booth Planner has no radial menu; arrows only move, as in Moduluxe.
+      if ((e.key === "q" || e.key === "Q" || e.key === "e" || e.key === "E") && !inInput && !e.ctrlKey && !e.metaKey && selectedUids.length) {
+        e.preventDefault();
+        const dir = (e.key === "q" || e.key === "Q") ? -1 : 1;
+        const delta = dir * (15 * Math.PI / 180);
+        setItems((prev) => {
+          const selItems = prev.filter((it) => selectedUids.includes(it.uid));
+          if (e.altKey) {
+            // Shift+Alt = cada objeto rota en su propio origen
+            return prev.map((it) => selectedUids.includes(it.uid) ? { ...it, rotY: it.rotY + delta } : it);
+          }
+          // rotar alrededor del pivote formal si hay grupo, o centroide si es selección manual
+          const allSameGroup = selItems.length > 1 && selItems.every((it) => getOuterGroupId(it) && getOuterGroupId(it) === getOuterGroupId(selItems[0]));
+          const pivotItem = allSameGroup ? (selItems.find((it) => it.pivotX != null) || selItems[0]) : null;
+          const pivotX = pivotItem ? (pivotItem.pivotX ?? pivotItem.x) : selItems.reduce((s, it) => s + it.x, 0) / selItems.length;
+          const pivotZ = pivotItem ? (pivotItem.pivotZ ?? pivotItem.z) : selItems.reduce((s, it) => s + it.z, 0) / selItems.length;
+          if (selItems.length > 1) {
+            const axis = new THREE.Vector3(0, 1, 0);
+            return prev.map((it) => {
+              if (!selectedUids.includes(it.uid)) return it;
+              const rel = new THREE.Vector3(it.x - pivotX, 0, it.z - pivotZ).applyAxisAngle(axis, delta);
+              return { ...it, x: pivotX + rel.x, z: pivotZ + rel.z, rotY: it.rotY + delta };
+            });
+          }
+          // objeto individual
+          return prev.map((it) => selectedUids.includes(it.uid) ? { ...it, rotY: it.rotY + delta } : it);
+        });
         return;
       }
 
@@ -4611,8 +4624,8 @@ socketStates: (() => {
           } else if (selectedUids.length === 1 && selectedItem) {
             title = selectedItem.kind === "wall" ? "Wall selected" : "Object selected"; color = "#00e5ff";
             hints = [
-              { key: "← → ↑ ↓", desc: "move" },
-              { key: "Shift + ← →", desc: "rotate 15°" },
+              { key: "← → ↑ ↓", desc: "move 1 cm (Shift = 10 cm)" },
+              { key: "Q / E", desc: "rotate 15°" },
               { key: "Ctrl+D", desc: "duplicate" },
               { key: "Del", desc: "delete" },
               { key: "✚", desc: "drag to create array" },
@@ -4621,8 +4634,8 @@ socketStates: (() => {
             title = `Group (${selectedUids.length} objects)`; color = "#00e5ff";
             hints = [
               { key: "← → ↑ ↓", desc: "move group" },
-              { key: "Shift + ← →", desc: "rotate around pivot" },
-              { key: "Shift + Alt + ← →", desc: "rotate each in place" },
+              { key: "Q / E", desc: "rotate around pivot" },
+              { key: "Alt + Q / E", desc: "rotate each in place" },
               { key: "Del", desc: "delete all" },
             ];
           }
@@ -4761,26 +4774,20 @@ socketStates: (() => {
               <div style={{ color: "#9ad6b4", fontWeight: 600, marginBottom: 2 }}>
                 {selectedUids.length > 1 ? `${selectedUids.length} selected` : "Selected"}
               </div>
-              <div>← →: rotate 15° (Shift = 1°)</div>
+              <div>← → ↑ ↓: move 1 cm (Shift = 10 cm) · Q / E: rotate 15°</div>
               <div>Delete / Backspace: delete</div>
               <div>Ctrl/Cmd + D: duplicate</div>
               <div>Ctrl/Cmd + Z: undo · Ctrl/Cmd + Y: redo</div>
               <div>Shift+click: add/remove from selection</div>
-              <div style={{ marginTop: 4, color: "#475569", fontSize: 10 }}>Mac</div>
-              <div>Right-click or Alt + drag: orbit · Ctrl + drag: pan</div>
-              <div style={{ marginTop: 4, color: "#475569", fontSize: 10 }}>PC</div>
-              <div>Right-click + drag: orbit · Middle-click: pan</div>
+              <div>Left-drag on empty space: orbit</div>
+              <div>Right-drag: pan · Middle-drag / Scroll: zoom</div>
             </>
           ) : (
             <>
               <div>Click: select · Drag: move</div>
               <div>Shift+click: multi-select</div>
-              <div style={{ marginTop: 4, color: "#475569", fontSize: 10 }}>Mac</div>
-              <div>Right-click or Alt + drag: orbit</div>
-              <div>Ctrl + drag: pan · Scroll: zoom</div>
-              <div style={{ marginTop: 4, color: "#475569", fontSize: 10 }}>PC</div>
-              <div>Right-click + drag: orbit</div>
-              <div>Middle-click + drag: pan · Scroll: zoom</div>
+              <div>Left-drag on empty space: orbit</div>
+              <div>Right-drag: pan · Middle-drag / Scroll: zoom</div>
             </>
           )}
         </div>
@@ -5076,7 +5083,7 @@ socketStates: (() => {
                 </div>
                 {allSameGroup && (
                   <div style={{ fontSize: 10, color: "#64748b", marginBottom: 8, lineHeight: 1.5 }}>
-                    ← → rotates around pivot · Shift+← → rotates each in place
+                    Q / E rotates around pivot · Alt+Q / E rotates each in place
                   </div>
                 )}
                 {allSameGroup && selItems[0].pivotX != null && (() => {
@@ -5357,8 +5364,8 @@ socketStates: (() => {
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ fontSize: 10, color: "#475569" }}>Shift + ← → · rotate group around pivot</div>
-                <div style={{ fontSize: 10, color: "#475569" }}>Shift + Alt + ← → · rotate each in place</div>
+                <div style={{ fontSize: 10, color: "#475569" }}>Q / E · rotate group around pivot</div>
+                <div style={{ fontSize: 10, color: "#475569" }}>Alt + Q / E · rotate each in place</div>
               </div>
             )}
           </div>
