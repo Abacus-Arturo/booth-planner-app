@@ -2696,6 +2696,8 @@ export default function BoothPlannerV2() {
         if (!child.isMesh || !child.material) return;
         const mats = Array.isArray(child.material) ? child.material : [child.material];
         mats.forEach((mat) => {
+          // hitbox materials (named "Transparent" in the GLB) must stay invisible but pickable
+          if (mat.name === "Transparent") { mat.transparent = true; mat.opacity = 0; mat.depthWrite = false; return; }
           if (isLocked) {
             mat.transparent = true;
             mat.opacity = 0.5;
